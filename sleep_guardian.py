@@ -1,4 +1,5 @@
 import asyncio
+import re
 import time
 import logging
 from datetime import datetime
@@ -8,7 +9,7 @@ from config import get_config
 import message_store
 from utils import now_cst
 from qq_adapter import get_qq_prompt, send_to_gateway, split_and_send
-from injection import InjectionEngine
+from qq_text_cleaner import clean_operit_style
 from monitor_db import get_latest_heartbeat, get_continuous_screen_on_duration, get_history_stats
 
 logger = logging.getLogger(__name__)
@@ -171,6 +172,29 @@ class SleepGuardian:
                     keep_image_turns=summary_interval
                 )
 
+                # 清理历史中的时间戳、小说风动作及旧 base64 大图，仅保留当次最新手机截屏
+                for msg in unified_history:
+                    if isinstance(msg.get('content'), str):
+                        msg['content'] = re.sub(r'^\[?\d{4}年\d{1,2}月\d{1,2}日\d{1,2}:\d{2}\]?\s*', '', msg['content'])
+                        if msg.get('role') == 'assistant':
+                            msg['content'] = clean_operit_style(msg['content'])
+                    elif isinstance(msg.get('content'), list):
+                        text_parts = []
+                        for block in msg['content']:
+                            if not isinstance(block, dict):
+                                continue
+                            btype = block.get('type')
+                            if btype == 'text':
+                                t = re.sub(r'^\[?\d{4}年\d{1,2}月\d{1,2}日\d{1,2}:\d{2}\]?\s*', '', block.get('text', ''))
+                                if msg.get('role') == 'assistant':
+                                    t = clean_operit_style(t)
+                                t = t.strip()
+                                if t:
+                                    text_parts.append(t)
+                            elif btype == 'image_url':
+                                text_parts.append('[历史图片]')
+                        msg['content'] = " ".join(text_parts) if text_parts else "[历史图片]"
+
                 # 4. 构造内部催睡系统事件提示词
                 stats = get_history_stats(minutes=30)
                 apps = stats.get("apps", [])
@@ -202,13 +226,7 @@ class SleepGuardian:
 
                 messages = [{"role": "system", "content": system_prompt}] + unified_history + [{"role": "user", "content": trigger_prompt}]
 
-                # 5. 上下文注入（会自动注入 <monitor_status> 及最新截屏多模态，沈栖能直接看到手机屏幕画面！）
-                engine = InjectionEngine()
-                messages = await engine.inject_memory_only(
-                    messages=messages,
-                    request_info={"model": qq_cfg.DEFAULT_MODEL, "source": "qq-sleep-guardian", "include_screenshot": True}
-                )
-
+                # 注：send_to_gateway 会经由 main.py 执行一次 inject_memory_only()（含截屏/监控/健康/记忆），此处不再预注入避免重复
                 session_id = f"qq-ruirui-sleep-guardian-{int(time.time())}"
                 reply = await asyncio.wait_for(
                     send_to_gateway(session_id, "qq-sleep-guardian", messages),

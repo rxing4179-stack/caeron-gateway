@@ -373,9 +373,27 @@ class InjectionEngine:
         logger.info(f"注入完成: 原始消息数={len(messages)}, 注入后消息数={len(injected_messages)}")
         return injected_messages
 
+    @staticmethod
+    def _has_recent_marker(messages: list[dict], markers: tuple[str, ...], tail: int = 15) -> bool:
+        """检查最近消息中是否已包含指定注入标记，防止重复注入"""
+        for msg in messages[-tail:]:
+            c = msg.get('content', '')
+            if isinstance(c, str):
+                if any(m in c for m in markers):
+                    return True
+            elif isinstance(c, list):
+                for b in c:
+                    if isinstance(b, dict):
+                        txt = str(b.get('text', ''))
+                        if any(m in txt for m in markers):
+                            return True
+        return False
+
     async def _inject_life_hub_status(self, messages: list[dict]):
         """注入 Life Hub 生活感知状态（用于 QQ 私聊与日常场景）"""
         try:
+            if self._has_recent_marker(messages, ("【生活状态感知 (Life Hub 实时数据)】",)):
+                return
             status = self._get_life_hub_status()
             lines = [
                 "【生活状态感知 (Life Hub 实时数据)】",
@@ -403,6 +421,8 @@ class InjectionEngine:
     async def _inject_monitor_status(self, messages: list[dict], request_info: dict = None):
         """注入手机端前台App监控、屏幕状态与多模态最新截屏（用于日常对话感知）"""
         try:
+            if self._has_recent_marker(messages, ("<monitor_status>", "蕊蕊手机屏幕截图")):
+                return
             import time
             import os
             import base64
@@ -541,6 +561,8 @@ class InjectionEngine:
     async def _inject_health_status(self, messages: list[dict], request_info: dict = None):
         """注入小米手环 9 Pro 健康状态（群聊跳过以保护隐私）"""
         try:
+            if self._has_recent_marker(messages, ("【健康数据 · 小米手环9 Pro】",)):
+                return
             source = str(request_info.get('source', '') if request_info else '')
             if source.startswith('qq-group'):
                 return

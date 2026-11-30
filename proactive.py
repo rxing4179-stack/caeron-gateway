@@ -12,7 +12,6 @@ from database import get_db
 from config import get_config
 import message_store
 from qq_adapter import get_qq_prompt, send_to_gateway, split_and_send
-from injection import InjectionEngine
 from utils import now_cst
 
 logger = logging.getLogger('caeron.proactive')
@@ -326,11 +325,21 @@ async def trigger_proactive(silence_minutes: float):
                     if msg.get('role') == 'assistant':
                         msg['content'] = clean_operit_style(msg['content'])
                 elif isinstance(msg.get('content'), list):
+                    text_parts = []
                     for block in msg['content']:
-                        if isinstance(block, dict) and block.get('type') == 'text':
-                            block['text'] = re.sub(r'^\[?\d{4}年\d{1,2}月\d{1,2}日\d{1,2}:\d{2}\]?\s*', '', block['text'])
+                        if not isinstance(block, dict):
+                            continue
+                        btype = block.get('type')
+                        if btype == 'text':
+                            t = re.sub(r'^\[?\d{4}年\d{1,2}月\d{1,2}日\d{1,2}:\d{2}\]?\s*', '', block.get('text', ''))
                             if msg.get('role') == 'assistant':
-                                block['text'] = clean_operit_style(block['text'])
+                                t = clean_operit_style(t)
+                            t = t.strip()
+                            if t:
+                                text_parts.append(t)
+                        elif btype == 'image_url':
+                            text_parts.append('[历史图片]')
+                    msg['content'] = " ".join(text_parts) if text_parts else "[历史图片]"
             
             current_time_str = now.strftime("%Y年%m月%d日 %H:%M")
             hour = now.hour
@@ -411,13 +420,8 @@ async def trigger_proactive(silence_minutes: float):
 - 日常闲扯与小情趣：两人的专属梗、随口搭话。"""
 
             messages = [{"role": "system", "content": system_prompt}] + unified_history + [{"role": "user", "content": trigger_prompt}]
-            
-            engine = InjectionEngine()
-            messages = await engine.inject_memory_only(
-                messages=messages,
-                request_info={"model": config.DEFAULT_MODEL, "source": "qq-proactive", "include_screenshot": include_screenshot}
-            )
-            
+
+            # 注：send_to_gateway 会经由 main.py 执行一次 inject_memory_only()（含截屏/监控/健康/记忆），此处不再预注入避免重复
             session_id = "qq-ruirui-proactive"
             reply = await send_to_gateway(session_id, "qq-proactive", messages)
             
