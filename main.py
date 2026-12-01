@@ -26,6 +26,7 @@ from proxy import proxy_chat_completion, proxy_models
 from injection import InjectionEngine
 from message_store import generate_conversation_id, ensure_conversation, store_incoming_messages
 from summarizer import get_summarizer
+from web_search import perform_web_search, encode_sources_header
 
 # 加载环境变量
 load_dotenv()
@@ -473,6 +474,8 @@ async def _handle_chat_completions(request: Request):
 
     # [Bugfix] Operit client unconditionally sends `enable_thinking` for some reason, which SiliconFlow strict validation rejects
     body.pop('enable_thinking', None)
+    # 提取前端联网搜索开关后剥离字段，避免未知参数导致上游 API 报错
+    enable_web_search = bool(body.pop('web_search', False))
 
     is_stream = body.get('stream', False)
     logger.info(f"收到请求: model={model}, stream={is_stream}")
@@ -1222,6 +1225,16 @@ async def _handle_chat_completions(request: Request):
                 _final_msgs[last_tool_idx]['content'] = original_content + patch
                 body['messages'] = _final_msgs
 
+    # === 联网搜索实时参考注入（仅当客户端明确开启 web_search 且非技术模式时执行） ===
+    search_sources = []
+    if enable_web_search and last_user_msg.strip() and not tech_mode:
+        search_pack = await perform_web_search(last_user_msg.strip(), max_results=5)
+        search_ctx = search_pack.get("context") or ""
+        search_sources = search_pack.get("sources") or []
+        if search_ctx and isinstance(body.get("messages"), list):
+            body["messages"] = [*body["messages"], {"role": "system", "content": search_ctx}]
+            logger.info(f"[WEB_SEARCH] 已注入 {len(search_sources)} 条检索来源到当前请求上下文")
+
     # 打印最终发送给 API 的 context
     final_msg_count = len(body['messages'])
     final_msg_chars = sum(_msg_chars(m) for m in body['messages'])
@@ -1272,6 +1285,16 @@ async def _handle_chat_completions(request: Request):
             # 成功，确保���记为��康
             await provider_manager.mark_healthy(provider['id'])
             logger.info(f"请求成功: 供应商={provider['name']}, 尝试次数={attempt + 1}")
+
+            if search_sources:
+                encoded_sources = encode_sources_header(search_sources)
+                if encoded_sources:
+                    response.headers['X-Cradle-Search-Sources'] = encoded_sources
+                    existing_expose = response.headers.get('Access-Control-Expose-Headers', '')
+                    if 'X-Cradle-Search-Sources' not in existing_expose:
+                        response.headers['Access-Control-Expose-Headers'] = (
+                            f"{existing_expose}, X-Cradle-Search-Sources".strip(', ')
+                        )
 
             return response
 
