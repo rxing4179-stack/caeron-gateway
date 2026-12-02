@@ -252,8 +252,72 @@ async def _search_bing_html(query: str, max_results: int, client: httpx.AsyncCli
         return []
 
 
-async def _perform_web_search_inner(user_msg: str, max_results: int = 5) -> Dict[str, Any]:
+async def _fetch_direct_page(url: str, client: httpx.AsyncClient) -> Optional[Dict[str, str]]:
+    """直连读取网页正文（国内无代理环境下替代 r.jina.ai），提取干净文本。"""
+    try:
+        resp = await client.get(url, headers=DEFAULT_HEADERS, timeout=3.5)
+        if resp.status_code != 200 or not resp.text:
+            return None
+        raw = resp.text
+        title_m = re.search(r"<title[^>]*>([\s\S]*?)</title>", raw, re.IGNORECASE)
+        title = _strip_tags(title_m.group(1))[:80] if title_m else url
+        cleaned = re.sub(
+            r"<(script|style|noscript|svg|nav|footer|header|aside)[^>]*>[\s\S]*?</\1>",
+            " ",
+            raw,
+            flags=re.IGNORECASE,
+        )
+        text = _strip_tags(cleaned)
+        if len(text) < 40:
+            return None
+        return {"title": title or url, "url": url, "content": text[:1800]}
+    except Exception as e:
+        logger.debug(f"[WEB_SEARCH] 直连抓取失败 ({url}): {e}")
+        return None
+
+
+async def _fetch_page_smart(url: str, proxy_url: Optional[str]) -> Optional[Dict[str, str]]:
+    """有代理时优先走 Jina Reader，无代理或失败时直接读取网页正文。"""
+    if proxy_url:
+        async with httpx.AsyncClient(proxy=proxy_url, timeout=4.5, follow_redirects=True) as pc:
+            page = await _fetch_jina_page(url, pc)
+            if page:
+                return page
+    async with httpx.AsyncClient(timeout=3.5, follow_redirects=True) as dc:
+        return await _fetch_direct_page(url, dc)
+
+
+async def search_only(query: str, max_results: int = 5) -> List[Dict[str, str]]:
+    """供 Agent tool_call 与快搜共用的纯网页检索函数（返回标题、URL 与摘要）。"""
+    clean_query = URL_PATTERN.sub("", (query or "")).strip()[:160]
+    if not clean_query:
+        return []
     proxy_url = _resolve_proxy_url()
+    results = await _search_tavily(clean_query, max_results, proxy_url)
+    if not results and proxy_url:
+        results = await _search_ddgs_pkg(clean_query, max_results, proxy_url)
+        if not results:
+            async with httpx.AsyncClient(proxy=proxy_url, timeout=4.5, follow_redirects=True) as pc:
+                results = await _search_ddg_html(clean_query, max_results, pc)
+    if not results:
+        async with httpx.AsyncClient(timeout=4.5, follow_redirects=True) as dc:
+            results = await _search_bing_html(clean_query, max_results, dc)
+    return results
+
+
+async def fetch_webpage_text(url: str, max_chars: int = 3200) -> Optional[Dict[str, str]]:
+    """供 Agent 主动点开网页阅读的统一正文提取入口。"""
+    clean_url = (url or "").strip()
+    if not _is_public_url(clean_url):
+        return None
+    proxy_url = _resolve_proxy_url()
+    page = await _fetch_page_smart(clean_url, proxy_url)
+    if page and len(page.get("content", "")) > max_chars:
+        page["content"] = page["content"][:max_chars]
+    return page
+
+
+async def _perform_web_search_inner(user_msg: str, max_results: int = 5) -> Dict[str, Any]:
     urls_in_msg = extract_urls(user_msg, limit=2)
     clean_query = URL_PATTERN.sub("", user_msg).strip()
     if len(clean_query) > 160:
@@ -263,32 +327,27 @@ async def _perform_web_search_inner(user_msg: str, max_results: int = 5) -> Dict
     pages: List[Dict[str, str]] = []
 
     if clean_query:
-        results = await _search_tavily(clean_query, max_results, proxy_url)
-        if not results:
-            results = await _search_ddgs_pkg(clean_query, max_results, proxy_url)
+        results = await search_only(clean_query, max_results=max_results)
 
-    async with httpx.AsyncClient(proxy=proxy_url, timeout=6.0, follow_redirects=True) as proxied_client:
-        if clean_query and not results:
-            results = await _search_ddg_html(clean_query, max_results, proxied_client)
-        if urls_in_msg:
-            fetched = await asyncio.gather(*[_fetch_jina_page(u, proxied_client) for u in urls_in_msg])
+    # 显式网址提取（独立超时保护，不拖垮搜索结果返回）
+    if urls_in_msg:
+        try:
+            fetched = await asyncio.wait_for(
+                asyncio.gather(*[fetch_webpage_text(u, max_chars=2200) for u in urls_in_msg]),
+                timeout=4.5,
+            )
             pages = [p for p in fetched if p]
+        except Exception:
+            pages = []
 
-    # 若外网代理未能拿到检索结果，直连尝试国内 Bing 兜底
-    if clean_query and not results:
-        async with httpx.AsyncClient(timeout=5.5, follow_redirects=True) as direct_client:
-            results = await _search_bing_html(clean_query, max_results, direct_client)
-            if not pages and urls_in_msg:
-                fetched = await asyncio.gather(*[_fetch_jina_page(u, direct_client) for u in urls_in_msg])
-                pages = [p for p in fetched if p]
-
-    # 对搜索首条再补充一段轻量正文（无显式链接时）
+    # 无显式链接时，给首条结果顺带补充一段正文摘录（失败安全跳过）
     if not pages and results:
-        top_url = results[0]["url"]
-        async with httpx.AsyncClient(proxy=proxy_url, timeout=4.5, follow_redirects=True) as reader_client:
-            first_page = await _fetch_jina_page(top_url, reader_client)
+        try:
+            first_page = await asyncio.wait_for(fetch_webpage_text(results[0]["url"], max_chars=1800), timeout=3.5)
             if first_page:
                 pages.append(first_page)
+        except Exception:
+            pass
 
     sources: List[Dict[str, str]] = []
     seen_urls = set()

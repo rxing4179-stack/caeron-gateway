@@ -27,6 +27,7 @@ from injection import InjectionEngine
 from message_store import generate_conversation_id, ensure_conversation, store_incoming_messages
 from summarizer import get_summarizer
 from web_search import perform_web_search, encode_sources_header
+from deep_research import stream_deep_research_sse
 
 # 加载环境变量
 load_dotenv()
@@ -268,6 +269,9 @@ async def get_qr():
 from qq_adapter import qq_router
 app.include_router(qq_router)
 
+from cradle_sync import cradle_sync_router
+app.include_router(cradle_sync_router)
+
 # ==================== 手机监控模块路由与DB初始化 ====================
 from monitor_routes import router as monitor_router
 from monitor_db import init_monitor_db
@@ -474,8 +478,11 @@ async def _handle_chat_completions(request: Request):
 
     # [Bugfix] Operit client unconditionally sends `enable_thinking` for some reason, which SiliconFlow strict validation rejects
     body.pop('enable_thinking', None)
-    # 提取前端联网搜索开关后剥离字段，避免未知参数导致上游 API 报错
+    # 提取前端联网搜索开关与模式（off / quick / deep）后剥离字段，避免未知参数导致上游 API 报错
     enable_web_search = bool(body.pop('web_search', False))
+    search_mode = str(body.pop('search_mode', '') or ('quick' if enable_web_search else 'off')).strip().lower()
+    if search_mode not in ('off', 'quick', 'deep'):
+        search_mode = 'quick' if enable_web_search else 'off'
 
     is_stream = body.get('stream', False)
     logger.info(f"收到请求: model={model}, stream={is_stream}")
@@ -1225,9 +1232,9 @@ async def _handle_chat_completions(request: Request):
                 _final_msgs[last_tool_idx]['content'] = original_content + patch
                 body['messages'] = _final_msgs
 
-    # === 联网搜索实时参考注入（仅当客户端明确开启 web_search 且非技术模式时执行） ===
+    # === 快搜注入（仅 search_mode == 'quick' 时在一次调用前注入搜索摘要；deep 模式交由自主浏览引擎接管） ===
     search_sources = []
-    if enable_web_search and last_user_msg.strip() and not tech_mode:
+    if search_mode == 'quick' and last_user_msg.strip() and not tech_mode:
         search_pack = await perform_web_search(last_user_msg.strip(), max_results=5)
         search_ctx = search_pack.get("context") or ""
         search_sources = search_pack.get("sources") or []
@@ -1271,6 +1278,17 @@ async def _handle_chat_completions(request: Request):
         try:
             # 更新最近使用时间
             await provider_manager.update_last_used(provider['id'])
+
+            if search_mode == 'deep' and not tech_mode:
+                await provider_manager.mark_healthy(provider['id'])
+                logger.info(f"[DEEP_RESEARCH] 交由 openai-agents 自主多步浏览: 供应商={provider['name']}, 模型={model}")
+                return await stream_deep_research_sse(
+                    body,
+                    provider,
+                    conversation_id=conversation_id,
+                    source=explicit_source,
+                    skip_messages_table=(tech_mode and not _is_qq),
+                )
 
             client_host = request.headers.get("host", "1.14.59.116:8080")
             response = await proxy_chat_completion(
@@ -1934,7 +1952,8 @@ async def admin_calendar(year: int = None, month: int = None):
         cursor = await db.execute(
             "SELECT date(created_at) as day, count(*) as count, "
             "SUM(CASE WHEN role='user' THEN 1 ELSE 0 END) as user_count, "
-            "SUM(CASE WHEN role='assistant' THEN 1 ELSE 0 END) as assistant_count "
+            "SUM(CASE WHEN role='assistant' THEN 1 ELSE 0 END) as assistant_count, "
+            "COALESCE(SUM(CASE WHEN token_count > 0 THEN token_count ELSE CAST(LENGTH(COALESCE(content, '')) * 0.6 AS INTEGER) END), 0) as tokens "
             "FROM messages WHERE created_at >= ? AND created_at < ? "
             "GROUP BY date(created_at) ORDER BY day",
             (start_date, end_date)
