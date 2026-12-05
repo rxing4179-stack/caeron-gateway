@@ -293,43 +293,41 @@ class MultiLevelSummarizer:
         return await self._get_latest_active_round_summary()
     
     async def _get_global_messages(self, since_summary: bool = True, max_messages_override: int = None) -> list:
-        """从messages表+unified_messages表(operit来源)合并拉取，覆盖技术模式期间的对话"""
+        """从messages表+unified_messages表(operit来源)合并拉取，覆盖技术模式期间的对话（纯主键尾部LIMIT+内存过滤，杜绝扫全表与OOM）"""
+        limit = max_messages_override if max_messages_override else self.max_context_messages
+        fetch_limit = max(int(limit) * 2, 200)
         db = await get_db()
         try:
             time_val = None
             if since_summary:
+                # 不限制 is_active=1，防止跨天日总结归档后找不到上次轮总时间
                 cursor = await db.execute(
-                    "SELECT created_at FROM summaries WHERE tag = 'round' AND is_active = 1 ORDER BY created_at DESC LIMIT 1"
+                    "SELECT created_at FROM summaries WHERE tag = 'round' ORDER BY created_at DESC LIMIT 1"
                 )
                 row = await cursor.fetchone()
                 if row:
-                    time_val = row["created_at"]
+                    time_val = str(row["created_at"])
 
-            # 查 messages 表
-            if time_val:
-                cursor = await db.execute(
-                    "SELECT role, content, created_at FROM messages WHERE created_at > ? ORDER BY created_at ASC",
-                    (time_val,)
-                )
-            else:
-                cursor = await db.execute(
-                    "SELECT role, content, created_at FROM messages ORDER BY created_at ASC"
-                )
+            # 纯主键倒序取尾部 N 条并在内存中过滤时间，避免 SQLite 带 WHERE 倒扫 2.4GB 全表
+            cursor = await db.execute(
+                "SELECT role, content, created_at FROM messages ORDER BY id DESC LIMIT ?",
+                (fetch_limit,)
+            )
             rows_msg = [dict(r) for r in await cursor.fetchall()]
-
-            # 查 unified_messages 表（仅 operit 来源，补充技术模式期间未进 messages 表的消息）
             if time_val:
-                cursor = await db.execute(
-                    "SELECT role, content, timestamp as created_at FROM unified_messages WHERE source = 'operit' AND timestamp > ? ORDER BY timestamp ASC",
-                    (time_val,)
-                )
-            else:
-                cursor = await db.execute(
-                    "SELECT role, content, timestamp as created_at FROM unified_messages WHERE source = 'operit' ORDER BY timestamp ASC"
-                )
-            rows_unified = [dict(r) for r in await cursor.fetchall()]
+                rows_msg = [r for r in rows_msg if str(r.get("created_at") or "") > time_val]
 
-            # 合并去重（以时间前19字符+role+content前50字符为key），按时间排序
+            cursor = await db.execute(
+                "SELECT source, role, content, timestamp as created_at FROM unified_messages ORDER BY id DESC LIMIT ?",
+                (fetch_limit,)
+            )
+            rows_unified = [
+                {"role": r["role"], "content": r["content"], "created_at": r["created_at"]}
+                for r in await cursor.fetchall()
+                if r["source"] == "operit" and (not time_val or str(r["created_at"] or "") > time_val)
+            ]
+
+            # 合并去重（以时间前19字符+role+content前50字符为key），按时间正序排列
             seen = set()
             merged = []
             for r in rows_msg + rows_unified:
@@ -339,7 +337,6 @@ class MultiLevelSummarizer:
                     merged.append(r)
             merged.sort(key=lambda x: str(x.get("created_at", "")))
 
-            limit = max_messages_override if max_messages_override else self.max_context_messages
             return merged[-limit:]
         finally:
             await db.close()
