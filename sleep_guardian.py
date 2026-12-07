@@ -24,6 +24,9 @@ class SleepGuardian:
     def __init__(self):
         self.remind_count = 0        # 当晚已催睡成功次数
         self.last_remind_time = None # 上次成功催睡时间戳
+        self.skip_until = 0          # SKIP/异常后的冷却截止时间戳
+        self.skip_package = None     # 触发 SKIP 时所在的应用包名
+        self.skip_is_asmr = False    # True=AI判断为ASMR静默30min（切换App解除），False=异常退避5min
         self.is_running = False
         self._task = None
 
@@ -69,9 +72,12 @@ class SleepGuardian:
     async def _check_and_remind(self):
         # 1. 检查时段窗口
         if not self._is_in_sleep_window():
-            if self.remind_count > 0:
+            if self.remind_count > 0 or self.skip_until > 0:
                 self.remind_count = 0
                 self.last_remind_time = None
+                self.skip_until = 0
+                self.skip_package = None
+                self.skip_is_asmr = False
             return
 
         latest = get_latest_heartbeat()
@@ -91,10 +97,13 @@ class SleepGuardian:
         
         # 2. 屏幕已熄灭：重置提醒状态
         if screen_state != "on":
-            if self.remind_count > 0:
+            if self.remind_count > 0 or self.skip_until > 0:
                 logger.info("[SLEEP_GUARDIAN] 检测到手机已锁屏，重置当夜催睡状态")
                 self.remind_count = 0
                 self.last_remind_time = None
+                self.skip_until = 0
+                self.skip_package = None
+                self.skip_is_asmr = False
             return
 
         # 3. 屏幕持续亮起：检查是否达到当晚催睡上限（最多 3 次）
@@ -110,11 +119,20 @@ class SleepGuardian:
             logger.info(f"[SLEEP_GUARDIAN] 检测到屏幕正在播放 ASMR 助眠应用 ({app_name}/{package})，豁免催睡")
             return
 
+        # SKIP / 异常退避冷却检查：防止同一应用每分钟重复触发死循环
+        if now_ts < self.skip_until:
+            if not self.skip_is_asmr or package == self.skip_package:
+                return
+            logger.info(f"[SLEEP_GUARDIAN] 检测到前台应用切换 ({self.skip_package} -> {package})，提前解除 ASMR SKIP 冷却")
+            self.skip_until = 0
+            self.skip_package = None
+            self.skip_is_asmr = False
+
         # 触发策略：
         # 第 1 次：连续亮屏达到 5 分钟
         if self.remind_count == 0 and duration_min >= 5.0:
             logger.warning(f"[SLEEP_GUARDIAN] 触发深夜睡眠一级提醒 (连续亮屏 {duration_min:.1f} min)")
-            sent = await self._trigger_ai_reminder(duration_min=duration_min, app_name=app_name, remind_level=1)
+            sent = await self._trigger_ai_reminder(duration_min=duration_min, app_name=app_name, remind_level=1, package=package)
             if sent:
                 self.remind_count = 1
                 self.last_remind_time = now_ts
@@ -124,7 +142,7 @@ class SleepGuardian:
             elapsed = now_ts - (self.last_remind_time or now_ts)
             if elapsed >= 600:
                 logger.warning(f"[SLEEP_GUARDIAN] 触发深夜睡眠二级升级提醒 (距离上次已过去 {elapsed//60} 分钟)")
-                sent = await self._trigger_ai_reminder(duration_min=duration_min, app_name=app_name, remind_level=2)
+                sent = await self._trigger_ai_reminder(duration_min=duration_min, app_name=app_name, remind_level=2, package=package)
                 if sent:
                     self.remind_count = 2
                     self.last_remind_time = now_ts
@@ -134,12 +152,12 @@ class SleepGuardian:
             elapsed = now_ts - (self.last_remind_time or now_ts)
             if elapsed >= 900:
                 logger.warning(f"[SLEEP_GUARDIAN] 触发深夜睡眠三级终次提醒 (距离上次已过去 {elapsed//60} 分钟)")
-                sent = await self._trigger_ai_reminder(duration_min=duration_min, app_name=app_name, remind_level=3)
+                sent = await self._trigger_ai_reminder(duration_min=duration_min, app_name=app_name, remind_level=3, package=package)
                 if sent:
                     self.remind_count = 3
                     self.last_remind_time = now_ts
 
-    async def _trigger_ai_reminder(self, duration_min: float, app_name: str, remind_level: int) -> bool:
+    async def _trigger_ai_reminder(self, duration_min: float, app_name: str, remind_level: int, package: str = "") -> bool:
         """
         触发 AI 主动消息唤醒机制，让沈栖实时生成催睡内容并发送至 QQ。
         如果网关在忙、超时或异常，直接放弃本次发送，不发任何写死文案。
@@ -233,9 +251,19 @@ class SleepGuardian:
                     timeout=90.0
                 )
 
-                # 6. 校验回复：若为空或明确输出 SKIP 则直接跳过不发
-                if not reply or "SKIP" in reply.upper() or len(reply.strip()) == 0:
-                    logger.info("[SLEEP_GUARDIAN] AI 未输出有效催睡内容或输出 SKIP，本次不发送")
+                # 6. 校验回复：若 AI 判断 SKIP 则同应用静默 30 分钟；若异常/空响应则退避 5 分钟
+                if not reply or not reply.strip() or reply.startswith("[QQ_ERROR]"):
+                    self.skip_until = int(time.time()) + 300
+                    self.skip_package = None
+                    self.skip_is_asmr = False
+                    logger.info("[SLEEP_GUARDIAN] AI 返回空内容或异常，退避冷却 5 分钟")
+                    return False
+
+                if "SKIP" in reply.upper():
+                    self.skip_until = int(time.time()) + 1800
+                    self.skip_package = package
+                    self.skip_is_asmr = True
+                    logger.info(f"[SLEEP_GUARDIAN] AI 判断 SKIP（ASMR/免打扰），同应用 ({app_name}/{package}) 静默冷却 30 分钟")
                     return False
 
                 # 7. 存储历史与发送 QQ 消息
@@ -246,7 +274,10 @@ class SleepGuardian:
                 return True
 
         except Exception as e:
-            logger.warning(f"[SLEEP_GUARDIAN] AI 催睡生成异常或超时，直接放弃本次发送: {e}")
+            self.skip_until = int(time.time()) + 300
+            self.skip_package = None
+            self.skip_is_asmr = False
+            logger.warning(f"[SLEEP_GUARDIAN] AI 催睡生成异常或超时，退避冷却 5 分钟: {e}")
             return False
 
 sleep_guardian = SleepGuardian()

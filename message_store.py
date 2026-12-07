@@ -814,7 +814,11 @@ async def store_assistant_response(conversation_id: str, content: str, source: s
         return
         
     upper_stripped = content.strip().upper()
-    if source == 'qq-proactive' and (upper_stripped in ('SKIP', '[SKIP]') or '[SKIP]' in upper_stripped):
+    if source in ('qq-proactive', 'qq-sleep-guardian') and (
+        upper_stripped in ('SKIP', '[SKIP]')
+        or '[SKIP]' in upper_stripped
+        or upper_stripped.startswith('SKIP')
+    ):
         return
     
     if skip_messages_table:
