@@ -181,7 +181,7 @@ import asyncio
 from fastapi.responses import StreamingResponse, JSONResponse
 from message_store import store_assistant_response
 from think_parser import ThinkTagParser, ReasoningStreamParser
-from exec_router import ExecTagStreamFilter, extract_exec_tags, strip_exec_tags, process_and_route
+from exec_router import ExecTagStreamFilter, extract_exec_tags, strip_exec_tags, process_and_route, has_exec_tag
 
 logger = logging.getLogger(__name__)
 
@@ -683,7 +683,7 @@ async def _proxy_stream(url: str, headers: dict, body: dict, timeout, provider: 
                     full_content = ''.join(collected_chunks)
                     # 1. 优先使用过滤器中捕获的 exec_blocks 列表
                     exec_blocks = exec_filter.exec_blocks
-                    if not exec_blocks and '<exec' in full_content:
+                    if not exec_blocks and has_exec_tag(full_content):
                         exec_blocks = extract_exec_tags(full_content)
                     
                     if exec_blocks:
@@ -767,7 +767,7 @@ async def _proxy_json(url: str, headers: dict, body: dict, timeout, provider: di
                 content = choices[0].get('message', {}).get('content', '')
                 if content:
                     clean_content = content
-                    if '<exec' in content:
+                    if has_exec_tag(content):
                         exec_blocks = extract_exec_tags(content)
                         if exec_blocks:
                             logger.info(f"[PROXY_JSON] 捕获到 {len(exec_blocks)} 个 exec 块，启动异步路由执行")

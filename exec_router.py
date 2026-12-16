@@ -18,24 +18,40 @@ ROUTER_TABLE: Dict[str, int] = {
     "memory": 8081,
 }
 
-# 正则表达式
+# 正则表达式：同时兼容 [[exec ...]]...[[/exec]]（防官逆过滤尖括号）、<exec ...>...</exec> 及全角 ＜exec ...＞...＜/exec＞
 EXEC_TAG_REGEX = re.compile(
-    r'<exec\s+service="([^"]+)"\s+method="([^"]+)">([\s\S]*?)</exec>',
+    r'(?:<|＜|\[\[)exec\s+service=["\']([^"\']+)["\']\s+method=["\']([^"\']+)["\']\s*(?:>|＞|\]\])([\s\S]*?)(?:<|＜|\[\[)/exec(?:>|＞|\]\])',
     re.IGNORECASE
 )
 
 STRIP_EXEC_REGEX = re.compile(
-    r'<exec\s+service="[^"]+"\s+method="[^"]+">[\s\S]*?</exec>\s*',
+    r'(?:<|＜|\[\[)exec\s+service=["\'][^"\']+["\']\s+method=["\'][^"\']+["\']\s*(?:>|＞|\]\])[\s\S]*?(?:<|＜|\[\[)/exec(?:>|＞|\]\])\s*',
     re.IGNORECASE
 )
 
 
+def has_exec_tag(text: str) -> bool:
+    """快速判断文本中是否包含任意格式的 exec 标签起始标记"""
+    if not text:
+        return False
+    low = text.lower()
+    return ('<exec' in low) or ('[[exec' in low) or ('＜exec' in low)
+
+
+def _has_exec_close(text: str) -> bool:
+    """快速判断文本中是否包含任意格式的 exec 闭合标记"""
+    if not text:
+        return False
+    low = text.lower()
+    return ('</exec>' in low) or ('[[/exec]]' in low) or ('＜/exec＞' in low)
+
+
 def extract_exec_tags(text: str) -> List[Dict[str, Any]]:
     """
-    从完整文本中提取所有 <exec> 标签块
+    从完整文本中提取所有 exec 标签块（支持 [[exec]] / <exec> / ＜exec＞）
     返回列表: [{'service': '...', 'method': '...', 'payload': {...}, 'raw': '...'}]
     """
-    if not text or '<exec' not in text:
+    if not has_exec_tag(text):
         return []
 
     blocks = []
@@ -63,9 +79,9 @@ def extract_exec_tags(text: str) -> List[Dict[str, Any]]:
 
 def strip_exec_tags(text: str) -> str:
     """
-    从文本中完全剔除所有 <exec>...</exec> 标签块
+    从文本中完全剔除所有 exec 标签块（支持 [[exec]] / <exec> / ＜exec＞）
     """
-    if not text or '<exec' not in text:
+    if not has_exec_tag(text):
         return text
     return STRIP_EXEC_REGEX.sub('', text).strip()
 
@@ -73,8 +89,8 @@ def strip_exec_tags(text: str) -> str:
 class ExecTagStreamFilter:
     """
     流式传输过滤器（透传模式）：
-    1. 流式输出原样透传给客户端（不剥离 <exec> 块），让前端实时可见
-    2. 在内部累积并解析所有 <exec> 块到 self.exec_blocks 中供网关路由执行
+    1. 流式输出原样透传给客户端（不剥离 exec 块），让前端实时可见
+    2. 在内部累积并解析所有 exec 块到 self.exec_blocks 中供网关路由执行
     """
     def __init__(self):
         self.buffer = ""
@@ -90,8 +106,8 @@ class ExecTagStreamFilter:
 
         self.buffer += chunk
 
-        # 实时检测是否有闭合的 </exec> 标签
-        if "</exec>" in self.buffer.lower():
+        # 实时检测是否有闭合的 exec 标签（</exec> / [[/exec]] / ＜/exec＞）
+        if _has_exec_close(self.buffer):
             blocks = extract_exec_tags(self.buffer)
             for b in blocks:
                 b_raw = b.get("raw", "")
@@ -106,7 +122,7 @@ class ExecTagStreamFilter:
         """
         流结束时调用，确保所有 exec 块均已捕获，返回空字符串（内容已实时透传）
         """
-        if self.buffer and "<exec" in self.buffer:
+        if has_exec_tag(self.buffer):
             blocks = extract_exec_tags(self.buffer)
             for b in blocks:
                 b_raw = b.get("raw", "")

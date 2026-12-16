@@ -19,7 +19,7 @@ from openai import AsyncOpenAI
 from agents import Agent, OpenAIChatCompletionsModel, Runner, function_tool, set_tracing_disabled
 from agents.stream_events import RawResponsesStreamEvent, RunItemStreamEvent
 
-from exec_router import extract_exec_tags, process_and_route, strip_exec_tags
+from exec_router import extract_exec_tags, process_and_route, strip_exec_tags, has_exec_tag
 from message_store import store_assistant_response
 from web_search import fetch_webpage_text, perform_web_search, search_only
 
@@ -270,7 +270,7 @@ async def stream_deep_research_sse(
             await client.close()
             if conversation_id and collected_answer:
                 full_content = "".join(collected_answer)
-                exec_blocks = extract_exec_tags(full_content) if "<exec" in full_content else []
+                exec_blocks = extract_exec_tags(full_content) if has_exec_tag(full_content) else []
                 if exec_blocks:
                     asyncio.create_task(process_and_route(exec_blocks, conversation_id))
                 clean_text = strip_exec_tags(full_content)
