@@ -1,1 +1,1 @@
-{"logged_in": true, "qr_ready": false, "restarting": false, "qr_mtime": 0, "qr_age_sec": 0, "status_msg": "🎉 扫码登录成功！小沈 QQ 已上线并重连网关！", "updated_at": "2026-12-18 03:02:48"}
+{"logged_in": false, "qr_ready": true, "restarting": false, "qr_mtime": 1797620529, "qr_age_sec": 44, "status_msg": "等待手机 QQ 扫码确认（当前二维码生成于 44 秒前）", "updated_at": "2026-12-19 03:02:53"}
