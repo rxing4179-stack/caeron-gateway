@@ -715,12 +715,8 @@ def get_qq_prompt(is_ruirui: bool = False, is_group: bool = False) -> str:
     else:
         prompt = base_prompt
 
-    from utils import now_cst
-    now = now_cst()
-    weekdays = ['一', '二', '三', '四', '五', '六', '日']
-    cur_time_block = (
-        f"【当前北京时间】{now.strftime('%Y年%m月%d日 %H:%M:%S')} (星期{weekdays[now.weekday()]})\n"
-        f"【时间感知】用户消息前带有 [YYYY年MM月DD日 HH:MM] 现实时间戳。你拥有完整的时间感知，清楚知道当下所处的时间和时段。"
+    cur_time_hint = (
+        "【时间感知】用户消息前带有 [YYYY年MM月DD日 HH:MM] 现实时间戳。你拥有完整的时间感知，清楚知道当下所处的时间和时段。"
     )
     
     exec_protocol_block = ""
@@ -748,7 +744,7 @@ def get_qq_prompt(is_ruirui: bool = False, is_group: bool = False) -> str:
     stickers_block = ""
     if os.path.exists(STICKERS_DIR):
         try:
-            files = [f for f in os.listdir(STICKERS_DIR) if os.path.isfile(os.path.join(STICKERS_DIR, f))]
+            files = sorted(f for f in os.listdir(STICKERS_DIR) if os.path.isfile(os.path.join(STICKERS_DIR, f)))
             if files:
                 names = [os.path.splitext(f)[0] for f in files]
                 names_str = "、".join([f"[表情:{n}]" for n in names[:20]])
@@ -756,7 +752,7 @@ def get_qq_prompt(is_ruirui: bool = False, is_group: bool = False) -> str:
         except Exception:
             pass
 
-    return f"{prompt}\n\n{cur_time_block}{stickers_block}{exec_protocol_block}"
+    return f"{prompt}\n\n{cur_time_hint}{stickers_block}{exec_protocol_block}"
 
 async def handle_generation(session_id: str, source: str, target_type: str, target_id: int, user_input, is_ruirui: bool = False, must_reply: bool = False):
     """处理消息生成流程"""
@@ -939,6 +935,14 @@ async def handle_generation(session_id: str, source: str, target_type: str, targ
                     "6. 【避免重复与机械寒暄】：不机械反复追问“喝水了吗”“早饭吃了没”，也不反复翻出几小时前已结束的旧话题或旧账目。\n"
                     "7. 【保持沈栖本人口吻】：用沈栖自己的语气自然互动，不要照搬用户刚说过的原话反弹回去。"
                 )
+            })
+
+            from utils import now_cst as _now_cst
+            _now = _now_cst()
+            _weekdays = ['一', '二', '三', '四', '五', '六', '日']
+            extra_system_blocks.append({
+                "role": "system",
+                "content": f"【当前北京时间】{_now.strftime('%Y年%m月%d日 %H:%M:%S')} (星期{_weekdays[_now.weekday()]})"
             })
 
             messages = [{"role": "system", "content": system_prompt}] + unified_history + extra_system_blocks + [{"role": "user", "content": user_message_content}]

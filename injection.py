@@ -104,6 +104,32 @@ from exec_router import get_and_consume_pending_results
 
 logger = logging.getLogger(__name__)
 
+import hashlib
+
+# 模块级缓存：记录每个会话当前批量裁剪的起点消息指纹，保证连续多轮前缀完全稳定
+_CONV_TRIM_ANCHORS: dict[str, str] = {}
+# 模块级缓存：记录每个 Operit/突触会话锁定的 DB message_index 起点，防止前端滑窗扔掉最老对话炸掉缓存
+_CONV_PINNED_START_IDX: dict[str, int] = {}
+
+
+def _calc_msg_sig(msg: dict) -> str:
+    """计算单条消息的轻量稳定指纹，用于滞回批量裁剪锚点匹配"""
+    role = msg.get('role', '')
+    c = msg.get('content', '')
+    if isinstance(c, str):
+        sample = c[:200]
+        length = len(c)
+    else:
+        try:
+            dumped = json.dumps(c, ensure_ascii=False)
+        except Exception:
+            dumped = str(c)
+        sample = dumped[:200]
+        length = len(dumped)
+    digest = hashlib.md5(f"{role}:{length}:{sample}".encode('utf-8', errors='ignore')).hexdigest()[:12]
+    return f"{role}:{length}:{digest}"
+
+
 class InjectionEngine:
     @staticmethod
     def _find_safe_before_latest_idx(messages: list[dict]) -> int:
@@ -209,6 +235,12 @@ class InjectionEngine:
         # 并行预启动外部网络请求（天气 + Embedding），使其与下方本地 SQLite 查询和状态读取同时进行
         self._start_parallel_prefetch(injected_messages, request_info)
             
+        # ==================== 防前端滑窗补齐（锁死会话起点前缀，保住上游缓存粘性路由） ====================
+        try:
+            await self._pin_history_prefix_from_db(injected_messages, request_info)
+        except Exception as e:
+            logger.error(f"[CACHE_PIN] 防滑窗补齐异常（不影响请求）: {e}")
+
         # ==================== 跨端历史自动拼接与陈旧上文修剪（必须在规则注入前对原始对话执行！） ====================
         try:
             await self._bridge_cross_platform_history(injected_messages, request_info)
@@ -223,7 +255,7 @@ class InjectionEngine:
             cursor = await db.execute('''
                 SELECT * FROM injection_rules 
                 WHERE is_enabled = 1 
-                ORDER BY priority ASC
+                ORDER BY priority ASC, id ASC
             ''')
             rules = [dict(row) for row in await cursor.fetchall()]
         finally:
@@ -299,10 +331,15 @@ class InjectionEngine:
                     injected_messages.insert(0, {'role': msg_role, 'content': msg_content})
                     
             elif position == 'system_append':
-                # 找到最后一条 system 消息
-                system_msgs = [m for m in injected_messages if m.get('role') == 'system']
-                if system_msgs:
-                    system_msgs[-1]['content'] = f"{system_msgs[-1]['content']}\n\n{msg_content}"
+                # 仅追加到最前面连续的 system 块（保护静态缓存前缀，避免误拼到末尾的 cross_platform_status 等动态 system 消息上）
+                leading_system = None
+                for m in injected_messages:
+                    if m.get('role') == 'system':
+                        leading_system = m
+                    else:
+                        break
+                if leading_system is not None:
+                    leading_system['content'] = f"{leading_system['content']}\n\n{msg_content}"
                 else:
                     injected_messages.insert(0, {'role': msg_role, 'content': msg_content})
                     
@@ -334,6 +371,14 @@ class InjectionEngine:
         except Exception as e:
             logger.error(f"音乐状态注入异常（不影响请求）: {e}")
 
+        # ==================== Life Hub 实时状态注入（动态区，从静态协议拆出以保护前缀缓存） ====================
+        try:
+            source = str(request_info.get('source', '') if request_info else '')
+            if not source.startswith('qq-group'):
+                await self._inject_life_hub_status(injected_messages)
+        except Exception as e:
+            logger.error(f"Life Hub 状态注入异常（不影响请求）: {e}")
+
         # ==================== 手机端监控状态注入 ====================
         try:
             await self._inject_monitor_status(injected_messages, request_info)
@@ -364,6 +409,9 @@ class InjectionEngine:
             await self._inject_exec_results(injected_messages, request_info)
         except Exception as e:
             logger.error(f"执行结果注入异常（不影响请求）: {e}")
+
+        # 合并对话区/末尾连续纯文本 system 动态条（跳过 [0] 纯静态规则与 [1] 准静态总结，保护缓存前缀边界）
+        self._merge_adjacent_str_system_messages(injected_messages, start_idx=2)
 
         # 处理 assistant_prefill
         if assistant_prefill_content:
@@ -694,9 +742,14 @@ class InjectionEngine:
                 msg_content = content_text
 
             if position == 'system_append':
-                system_msgs = [m for m in injected_messages if m.get('role') == 'system']
-                if system_msgs:
-                    system_msgs[-1]['content'] = f"{system_msgs[-1]['content']}\n\n{msg_content}"
+                leading_system = None
+                for m in injected_messages:
+                    if m.get('role') == 'system':
+                        leading_system = m
+                    else:
+                        break
+                if leading_system is not None:
+                    leading_system['content'] = f"{leading_system['content']}\n\n{msg_content}"
                 else:
                     injected_messages.insert(0, {'role': msg_role, 'content': msg_content})
             elif position == 'before_latest':
@@ -722,7 +775,7 @@ class InjectionEngine:
 
     async def _inject_exec_results(self, messages: list[dict], request_info: dict = None):
         """
-        注入已完成但未消费的 <exec> 执行结果到系统消息最前面
+        注入已完成但未消费的 exec 执行结果到动态末尾区（before_latest），避免污染前置静态系统缓存
         """
         conversation_id = request_info.get('conversation_id') if request_info else None
         results = await get_and_consume_pending_results(conversation_id)
@@ -730,14 +783,10 @@ class InjectionEngine:
             return
 
         exec_text = "\n\n".join(results)
-        logger.info(f"[EXEC_INJECT] 注入 {len(results)} 条执行结果到系统消息顶部 (conv_id={conversation_id})")
+        logger.info(f"[EXEC_INJECT] 注入 {len(results)} 条执行结果到动态区 (conv_id={conversation_id})")
 
-        # 注入到第一条 system 消息的最前面；如果没有 system 消息，则在 messages[0] 插入一条 system 消息
-        system_msg = next((m for m in messages if m.get('role') == 'system'), None)
-        if system_msg:
-            system_msg['content'] = f"{exec_text}\n\n{system_msg['content']}"
-        else:
-            messages.insert(0, {'role': 'system', 'content': exec_text})
+        insert_idx = self._find_safe_before_latest_idx(messages)
+        messages.insert(insert_idx, {'role': 'system', 'content': exec_text})
 
     async def _inject_music_status(self, messages: list[dict]):
         """注入网易云一起听状态"""
@@ -879,6 +928,7 @@ class InjectionEngine:
         db = await get_db()
         try:
             parts = []
+            dynamic_parts = []
             has_any_summaries = False
 
             # 0. 季总层级（长期宏观记忆，覆盖已归档过往季度）
@@ -1049,8 +1099,8 @@ class InjectionEngine:
                                     logger.error(f"[记忆注入] 记录 recall_log 失败: {e_log}")
                                     recall_log_id = 0
 
-                                parts.append("【脑海中浮现的旧日记忆碎片】")
-                                parts.append("（注意：以下碎片可能由多段历史事实或推断组成，包含过去的状态和已解决的旧事，仅供背景参考）")
+                                dynamic_parts.append("【脑海中浮现的旧日记忆碎片】")
+                                dynamic_parts.append("（注意：以下碎片可能由多段历史事实或推断组成，包含过去的状态和已解决的旧事，仅供背景参考）")
                                 from utils import smart_truncate_dialogue
                                 for sim, frag in top_fragments:
                                     frag_content = frag['content']
@@ -1058,61 +1108,65 @@ class InjectionEngine:
                                     date_tag = f" - 记录于 {created_at[:10]}" if created_at else ""
                                     trunc_frag = smart_truncate_dialogue(frag_content, 120).replace('\n', '  ')
                                     prefix = f"[r{recall_log_id}] " if recall_log_id else ""
-                                    parts.append(f"- {prefix}[旧记忆碎片{date_tag}] {trunc_frag}")
+                                    dynamic_parts.append(f"- {prefix}[旧记忆碎片{date_tag}] {trunc_frag}")
 
             except Exception as e:
                 logger.error(f"[记忆注入] 语义召回失败（不影响主流程）: {e}")
 
-            # 注入情感里程碑 (门控机制)
+            # 注入情感里程碑 (门控机制，放动态区避免破坏准静态总结缓存)
             try:
                 milestone_blocks = await self._get_milestones_injection(last_user_msg, user_emb if 'user_emb' in locals() else None, db)
                 if milestone_blocks:
-                    parts.extend(milestone_blocks)
+                    dynamic_parts.extend(milestone_blocks)
             except Exception as e_ms:
                 logger.error(f"[记忆注入] 注入情感里程碑异常: {e_ms}")
 
         finally:
             await db.close()
 
-        if not parts:
-            logger.info(f"[记忆注入] 无任何活跃总结，跳过")
-            return
-
         from datetime import datetime, timezone, timedelta
         shanghai_tz = timezone(timedelta(hours=8))
         now_str = datetime.now(shanghai_tz).strftime('%Y-%m-%d %H:%M:%S')
-        lines = [f"now: {now_str} (Asia/Shanghai)"]
-        lines.append("<context_summaries>")
-        lines.append(f"以下是今天（{datetime.now().strftime('%Y-%m-%d')}）及近期的记忆摘要，供你参考当前上下文：")
-        
+
+        # 1) 准静态总结区：放最前面连续 system 消息之后（不含秒级 now: 时间戳、不含 24h 统计与每轮召回碎片）
+        if parts:
+            lines = ["<context_summaries>"]
+            lines.append("以下是近期的记忆摘要（按时间正序），供你参考当前上下文：")
+            lines.extend(parts)
+            lines.append("</context_summaries>")
+            summary_text = "\n".join(lines)
+
+            insert_idx = 0
+            for i, m in enumerate(messages):
+                if m.get('role') == 'system':
+                    insert_idx = i + 1
+                else:
+                    break
+            messages.insert(insert_idx, {'role': 'system', 'content': summary_text})
+        else:
+            logger.info("[记忆注入] 无任何活跃总结，跳过准静态总结块")
+
+        # 2) 纯动态区：now: 秒级时间 + 24h 记忆统计 + 语义召回碎片 + 情感里程碑 -> 全放最新消息之前
+        dyn_lines = [f"now: {now_str} (Asia/Shanghai)"]
         rej_count, written_count, recent_rejections, err_msg = self._get_memory_stats_24h()
         if err_msg:
-            lines.append(f"[系统记忆状态] memory_stats: ERROR ({err_msg})")
+            dyn_lines.append(f"[系统记忆状态] memory_stats: ERROR ({err_msg})")
         else:
             skipped_str = f" / embedding_skipped: {getattr(self, '_last_skipped_count', 0)}" if getattr(self, '_last_skipped_count', 0) > 0 else ""
-            lines.append(f"[系统记忆状态] memory_written_24h: {written_count} / memory_rejected_24h: {rej_count}{skipped_str}")
+            dyn_lines.append(f"[系统记忆状态] memory_written_24h: {written_count} / memory_rejected_24h: {rej_count}{skipped_str}")
             if recent_rejections:
-                lines.append("【最近拒收的记忆碎片】")
+                dyn_lines.append("【最近拒收的记忆碎片】")
                 for r in recent_rejections:
                     reason = r.get('reason', 'unknown')
                     raw_text = r.get('raw_fragment_text', '')[:40].replace('\n', ' ')
-                    lines.append(f" - [{reason}] {raw_text}...")
-        
-        lines.extend(parts)
-        lines.append("</context_summaries>")
-        
-        summary_text = "\n".join(lines)
+                    dyn_lines.append(f" - [{reason}] {raw_text}...")
+        if dynamic_parts:
+            dyn_lines.extend(dynamic_parts)
+        dyn_text = "\n".join(dyn_lines)
+        dyn_insert_idx = self._find_safe_before_latest_idx(messages)
+        messages.insert(dyn_insert_idx, {'role': 'system', 'content': dyn_text})
 
-        # 注入位置：在最前面的连续 system 消息之后（遇到对话即停止，防止插入到尾部强提醒之后割裂对话上下文）
-        insert_idx = 0
-        for i, m in enumerate(messages):
-            if m.get('role') == 'system':
-                insert_idx = i + 1
-            else:
-                break
-        messages.insert(insert_idx, {'role': 'system', 'content': summary_text})
-
-        # === 弹性预算裁剪（方案 A：最多 18 条，保底 6 条，字符预算 12,000 字符） ===
+        # === 滞回分批裁剪（Hysteresis Batch Trimming）：保护对话历史前缀连续多轮不变 ===
         system_indices = []
         dialog_indices = []
         for i, m in enumerate(messages):
@@ -1121,39 +1175,61 @@ class InjectionEngine:
             else:
                 dialog_indices.append(i)
 
-        MAX_TURNS = 18
+        MAX_TURNS_HIGH = 30
+        MAX_CHARS_HIGH = 21000
+        TARGET_TURNS_LOW = 16
+        TARGET_CHARS_LOW = 11500
         MIN_TURNS = 6
-        MAX_CHARS = 12000
 
-        # 从最新一条对话向前逆向扫描计算文本字符量
-        kept_dialog_indices = []
-        current_chars = 0
-        for d_idx in reversed(dialog_indices):
+        def _eff_len(d_idx: int) -> int:
             m_content = messages[d_idx].get('content', '')
             c_str = m_content if isinstance(m_content, str) else json.dumps(m_content, ensure_ascii=False)
             c_len = len(c_str)
-            # 过滤多模态大图 base64 造成的字符虚高统计（按约 1500 字符当量计入预算）
             if c_len > 10000 and ('image_url' in c_str or 'data:image' in c_str):
-                effective_len = 1500
-            else:
-                effective_len = c_len
-                
-            if len(kept_dialog_indices) < MIN_TURNS:
-                # 保底保留最新的 MIN_TURNS 条
-                kept_dialog_indices.append(d_idx)
-                current_chars += effective_len
-            elif len(kept_dialog_indices) < MAX_TURNS:
-                if current_chars + effective_len <= MAX_CHARS:
+                return 1500
+            return c_len
+
+        conv_id = str((request_info or {}).get('conversation_id') or '')
+        anchor_pos = 0
+        if conv_id and conv_id in _CONV_TRIM_ANCHORS and len(dialog_indices) > MIN_TURNS:
+            saved_sig = _CONV_TRIM_ANCHORS[conv_id]
+            max_search = len(dialog_indices) - MIN_TURNS
+            for pos in range(max_search):
+                if _calc_msg_sig(messages[dialog_indices[pos]]) == saved_sig:
+                    anchor_pos = pos
+                    break
+
+        active_dialog_indices = dialog_indices[anchor_pos:]
+        active_chars = sum(_eff_len(d_idx) for d_idx in active_dialog_indices)
+        active_count = len(active_dialog_indices)
+
+        if active_count <= MAX_TURNS_HIGH and active_chars <= MAX_CHARS_HIGH:
+            # 未触及上限：保持锚点不动，连续多轮对话前缀 100% 稳定以命中缓存
+            kept_set = set(active_dialog_indices)
+            current_chars = active_chars
+            need_update_anchor = False
+        else:
+            # 超过上限：一次性批量回落到 TARGET_LOW（保底 MIN_TURNS），再固定新锚点
+            kept_dialog_indices = []
+            current_chars = 0
+            for d_idx in reversed(dialog_indices):
+                effective_len = _eff_len(d_idx)
+                if len(kept_dialog_indices) < MIN_TURNS:
                     kept_dialog_indices.append(d_idx)
                     current_chars += effective_len
+                elif len(kept_dialog_indices) < TARGET_TURNS_LOW:
+                    if current_chars + effective_len <= TARGET_CHARS_LOW:
+                        kept_dialog_indices.append(d_idx)
+                        current_chars += effective_len
+                    else:
+                        logger.info(f"[记忆裁剪-分批回落] 触发上限({active_count}条/{active_chars}字) -> 回落至 {len(kept_dialog_indices)} 条({current_chars}字)")
+                        break
                 else:
-                    # 超过字符预算，停止向前追溯
-                    logger.info(f"[记忆裁剪-预算截断] 达到字符预算限制 ({current_chars}+{effective_len} > {MAX_CHARS})，保留最新 {len(kept_dialog_indices)} 条对话")
+                    logger.info(f"[记忆裁剪-分批回落] 触发上限({active_count}条/{active_chars}字) -> 回落至 {len(kept_dialog_indices)} 条({current_chars}字)")
                     break
-            else:
-                break
+            kept_set = set(kept_dialog_indices)
+            need_update_anchor = True
 
-        kept_set = set(kept_dialog_indices)
         # 工具链完整性保护：绝不能割裂 tool 与其调用的 assistant！
         while True:
             expanded = False
@@ -1192,6 +1268,9 @@ class InjectionEngine:
                 kept_set.remove(first_idx)
                 sorted_kept = sorted(kept_set)
 
+        if conv_id and sorted_kept and (need_update_anchor or conv_id not in _CONV_TRIM_ANCHORS):
+            _CONV_TRIM_ANCHORS[conv_id] = _calc_msg_sig(messages[sorted_kept[0]])
+
         kept_dialog_set = kept_set
         trimmed_count = len(dialog_indices) - len(kept_dialog_set)
         if trimmed_count > 0:
@@ -1199,9 +1278,9 @@ class InjectionEngine:
             new_messages = [messages[i] for i in sorted(keep_indices)]
             messages.clear()
             messages.extend(new_messages)
-            logger.info(f"[记忆裁剪-出口] 裁掉 {trimmed_count} 条已总结旧消息，保留 {len(kept_dialog_set)} 条对话 ({current_chars} 字符) + {len(system_indices)} 条system")
+            logger.info(f"[记忆裁剪-出口] 裁掉 {trimmed_count} 条旧消息，保留 {len(kept_dialog_set)} 条对话 ({current_chars} 字符) + {len(system_indices)} 条system (batch_anchor={'updated' if need_update_anchor else 'locked'})")
         else:
-            logger.info(f"[记忆裁剪-出口] 对话 {len(dialog_indices)} 条未超出预算限制 ({current_chars} 字符)，不裁剪")
+            logger.info(f"[记忆裁剪-出口] 对话 {len(dialog_indices)} 条未超出滞回上限 ({current_chars} 字符)，不裁剪")
 
         logger.info(f"[记忆注入] 注入 {len(parts)} 条多级总结")
 
@@ -1573,6 +1652,137 @@ class InjectionEngine:
         for k, v in replacements.items():
             text = text.replace(k, str(v))
         return text
+
+    async def _pin_history_prefix_from_db(self, messages: list[dict], request_info: dict) -> None:
+        """
+        防前端滑窗补齐：
+        突触/Operit 前端每轮只发最近 16 条对话，每聊 1 句就滑掉最老 2 条，会导致 poke2api 等上游按首轮对话哈希的粘性路由失配（0% 缓存）。
+        这里从 gateway.db 的 messages 表补回当前锚点到客户端起点之间刚被滑掉的纯文字历史，
+        锁死最开头那几条对话连续多轮纹丝不动；累计超过 28 条或 19000 字时才一次性批量推进锚点。
+        """
+        if not request_info:
+            return
+        source = str(request_info.get('source', '') or '').lower()
+        if source != 'operit':
+            return
+        conv_id = str(request_info.get('conversation_id') or '').strip()
+        if not conv_id:
+            return
+        # 存在 tool 调用链时不干预，避免影响工具上下文
+        if any(m.get('role') == 'tool' or (m.get('role') == 'assistant' and m.get('tool_calls')) for m in messages):
+            return
+
+        # 找到客户端发来的第一条非 system 对话消息
+        first_pos = None
+        for i, m in enumerate(messages):
+            if m.get('role') != 'system':
+                first_pos = i
+                break
+        if first_pos is None:
+            return
+
+        first_msg = messages[first_pos]
+        first_role = first_msg.get('role', '')
+        fc = first_msg.get('content', '')
+        if isinstance(fc, list):
+            first_text = '\n'.join(b.get('text', '') for b in fc if isinstance(b, dict) and b.get('type') == 'text').strip()
+        elif isinstance(fc, str):
+            first_text = fc.strip()
+        else:
+            return
+        if not first_text:
+            return
+
+        def _norm_prefix(t: str) -> str:
+            t = re.sub(r'\n?\[已发 \d+ 张图片\]\s*$', '', t).strip()
+            return t[:80]
+
+        first_norm = _norm_prefix(first_text)
+        if not first_norm:
+            return
+
+        db = await get_db()
+        try:
+            cursor = await db.execute(
+                """SELECT message_index, role, content FROM messages
+                   WHERE conversation_id = ?
+                   ORDER BY message_index DESC LIMIT 60""",
+                (conv_id,)
+            )
+            rows = [dict(r) for r in await cursor.fetchall()]
+        finally:
+            await db.close()
+
+        if not rows:
+            return
+        rows.reverse()  # 按 message_index 正序
+
+        # 找到客户端最老一条消息在 DB 里的 message_index
+        client_start_idx = None
+        for r in rows:
+            if r['role'] != first_role:
+                continue
+            rc = (r.get('content') or '').strip()
+            if rc == first_text or (len(first_norm) >= 12 and _norm_prefix(rc) == first_norm):
+                client_start_idx = r['message_index']
+                break
+
+        if client_start_idx is None:
+            logger.debug(f"[CACHE_PIN] 未在 DB 匹配到客户端起点 (conv={conv_id[:8]})，跳过补齐")
+            return
+
+        MAX_PIN_TURNS = 28
+        MAX_PIN_CHARS = 19000
+
+        pinned_idx = _CONV_PINNED_START_IDX.get(conv_id)
+        if pinned_idx is None or pinned_idx > client_start_idx:
+            # 首次建立锁锚，或前端发生回滚/新分支，对齐到当前起点
+            _CONV_PINNED_START_IDX[conv_id] = client_start_idx
+            logger.info(f"[CACHE_PIN] 初始化起点锚点 conv={conv_id[:8]} pinned_idx={client_start_idx}")
+            return
+
+        if pinned_idx == client_start_idx:
+            return
+
+        # 收集被前端滑掉的缺失历史 (pinned_idx <= message_index < client_start_idx)
+        missing_rows = [
+            r for r in rows
+            if pinned_idx <= r['message_index'] < client_start_idx
+            and r['role'] in ('user', 'assistant')
+            and isinstance(r.get('content'), str)
+            and 'data:image' not in r['content']
+            and len(r['content']) <= 5000
+        ]
+        if not missing_rows:
+            return
+
+        # 确保补齐后起点必须以 user 开头
+        while missing_rows and missing_rows[0]['role'] != 'user':
+            missing_rows.pop(0)
+        if not missing_rows:
+            _CONV_PINNED_START_IDX[conv_id] = client_start_idx
+            return
+
+        client_dialog_count = sum(1 for m in messages[first_pos:] if m.get('role') != 'system')
+        client_dialog_chars = sum(
+            1500 if (len(json.dumps(m.get('content', ''), ensure_ascii=False)) > 10000 and 'data:image' in str(m.get('content', '')))
+            else len(m.get('content', '')) if isinstance(m.get('content', ''), str) else 500
+            for m in messages[first_pos:] if m.get('role') != 'system'
+        )
+        missing_chars = sum(len(r['content']) for r in missing_rows)
+        total_turns = len(missing_rows) + client_dialog_count
+        total_chars = missing_chars + client_dialog_chars
+
+        if total_turns > MAX_PIN_TURNS or total_chars > MAX_PIN_CHARS:
+            # 达到批量上限，一次性推进锚点回落到客户端最新窗口，重新开一锅缓存
+            _CONV_PINNED_START_IDX[conv_id] = client_start_idx
+            logger.info(f"[CACHE_PIN] 达到上限({total_turns}条/{total_chars}字)，批量推进锚点 -> pinned_idx={client_start_idx}")
+            return
+
+        # 把被滑掉的纯文字历史原样补回对话开头，锁死前缀！
+        prepend_msgs = [{"role": r['role'], "content": r['content']} for r in missing_rows]
+        messages[first_pos:first_pos] = prepend_msgs
+        logger.info(f"[CACHE_PIN] 已从 DB 补齐 {len(prepend_msgs)} 条被前端滑掉的历史 (conv={conv_id[:8]}, pinned_idx={pinned_idx}->{client_start_idx}, total={total_turns}条/{total_chars}字)")
 
     async def _bridge_cross_platform_history(self, messages: list[dict], request_info: dict) -> None:
         """

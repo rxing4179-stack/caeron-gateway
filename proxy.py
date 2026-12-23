@@ -396,6 +396,100 @@ def sanitize_tool_chain(messages: list[dict]) -> list[dict]:
     return merged
 
 
+def _demote_trailing_system_messages(messages: list[dict]) -> int:
+    """
+    保留最前面连续的 system 消息（纯静态规则 + 准静态记忆总结）不动；
+    一旦进入对话流（遇到第一条非 system 消息）后，把后面出现的任何 role=system 动态块降级为 role=user，
+    防止 OpenAI->Gemini 转换器将末尾动态时间/状态提回顶部 systemInstruction 炸掉前缀缓存。
+    """
+    seen_non_system = False
+    demoted = 0
+    for msg in messages:
+        role = msg.get('role')
+        if role == 'system':
+            if seen_non_system:
+                msg['role'] = 'user'
+                c = msg.get('content')
+                if isinstance(c, str):
+                    s = c.strip()
+                    if not (s.startswith('<system>') and s.endswith('</system>')):
+                        msg['content'] = f"<system>\n{c}\n</system>"
+                demoted += 1
+        else:
+            seen_non_system = True
+    if demoted:
+        logger.info(f"[CACHE_GUARD] 已将对话流后的 {demoted} 条动态 system 块降级为 user，防止被上游提回 systemInstruction 破坏缓存")
+    return demoted
+
+
+def _merge_leading_system_messages(messages: list[dict]) -> int:
+    """将最前面连续的纯文本 system 消息合并为 1 条，兼容 OpenAI->Gemini 转换器与前端滑窗缓存命中"""
+    merged = 0
+    while (
+        len(messages) >= 2
+        and messages[0].get('role') == 'system'
+        and messages[1].get('role') == 'system'
+        and isinstance(messages[0].get('content'), str)
+        and isinstance(messages[1].get('content'), str)
+    ):
+        messages[0]['content'] = f"{messages[0]['content'].rstrip()}\n\n{messages[1]['content'].lstrip()}"
+        messages.pop(1)
+        merged += 1
+    if merged:
+        logger.info(f"[CACHE_GUARD] 已将顶部 {merged + 1} 条连续 system 消息合并为 1 条 (总长={len(messages[0]['content'])} 字符)")
+    return merged
+
+
+def _apply_claude_cache_control(messages: list[dict]) -> None:
+    """仅给最前面最多 2 条连续的纯文本 system 消息（纯静态规则 + 准静态记忆总结）打上 Claude ephemeral 缓存断点"""
+    tagged = 0
+    for msg in messages:
+        if msg.get('role') != 'system':
+            break
+        if tagged >= 2:
+            break
+        content = msg.get('content')
+        if isinstance(content, str) and len(content) >= 200:
+            msg['content'] = [
+                {
+                    'type': 'text',
+                    'text': content,
+                    'cache_control': {'type': 'ephemeral'},
+                }
+            ]
+            tagged += 1
+    if tagged:
+        logger.info(f"[CACHE_CONTROL] 已为 Claude 模型前置 {tagged} 个 system 块添加 ephemeral 缓存断点")
+
+
+def _log_cache_usage(provider_name: str, model: str, usage: dict, stream: bool) -> None:
+    """统一记录上游返回的 prompt / cached / completion token 统计，方便排查缓存命中率"""
+    if not isinstance(usage, dict) or not usage:
+        return
+    prompt_tokens = usage.get('prompt_tokens')
+    completion_tokens = usage.get('completion_tokens')
+    details = usage.get('prompt_tokens_details') or {}
+    cached_tokens = (
+        details.get('cached_tokens')
+        if isinstance(details, dict) and details.get('cached_tokens') is not None
+        else usage.get('cache_read_input_tokens', 0)
+    )
+    cache_create = usage.get('cache_creation_input_tokens', 0)
+    ratio = ""
+    try:
+        pt = int(prompt_tokens or 0)
+        ct = int(cached_tokens or 0)
+        if pt > 0:
+            ratio = f" ({ct * 100.0 / pt:.1f}%)"
+    except Exception:
+        pass
+    logger.info(
+        f"[CACHE_USAGE] provider={provider_name} model={model} stream={stream} "
+        f"prompt={prompt_tokens} cached={cached_tokens}{ratio} create={cache_create} "
+        f"completion={completion_tokens} raw={json.dumps(usage, ensure_ascii=False)}"
+    )
+
+
 async def proxy_chat_completion(request_body: dict, provider: dict, conversation_id: str = None, source: str = 'operit', skip_messages_table: bool = False, client_host: str = '1.14.59.116:8080'):
     """
     转发 chat completion 请求到上游供应商
@@ -456,6 +550,13 @@ async def proxy_chat_completion(request_body: dict, provider: dict, conversation
     # 超时设置：连接 10 秒，读取 300 秒（长回复需要）
     timeout = httpx.Timeout(connect=10.0, read=300.0, write=10.0, pool=10.0)
 
+    # [CACHE_GUARD] 防止对话末尾的动态 system 块被 OpenAI->Gemini 中转站提回顶部 systemInstruction 破坏缓存
+    if isinstance(request_body.get('messages'), list):
+        _demote_trailing_system_messages(request_body['messages'])
+        # 非 Claude 模型合并顶部连续 system 为 1 条（Claude 保留最多 2 段以贴 ephemeral 断点）
+        if 'claude' not in str(req_model).lower():
+            _merge_leading_system_messages(request_body['messages'])
+
     logger.info(f"转发请求到 {provider['name']}: {upstream_url} (stream={is_stream})")
 
     # 后台落盘调试包，不阻塞主请求路径
@@ -463,6 +564,14 @@ async def proxy_chat_completion(request_body: dict, provider: dict, conversation
         asyncio.create_task(asyncio.to_thread(_dump_last_request, request_body))
     except Exception as e:
         logger.debug(f"create_task dump ignored: {e}")
+
+    # [CACHE_CONTROL] 仅对 Claude 模型自动给前置静态/准静态 system 块加显式 ephemeral 缓存断点
+    if 'claude' in str(req_model).lower() and isinstance(request_body.get('messages'), list):
+        _apply_claude_cache_control(request_body['messages'])
+
+    # [CACHE_USAGE] 流式请求携带 stream_options.include_usage 以便日志记录上游 cached_tokens
+    if is_stream and not is_image_model(req_model) and 'stream_options' not in request_body:
+        request_body['stream_options'] = {'include_usage': True}
 
     if is_stream:
         return await _proxy_stream(upstream_url, headers, request_body, timeout, provider, conversation_id, source, skip_messages_table, client_host=client_host)
@@ -574,7 +683,13 @@ async def _proxy_stream(url: str, headers: dict, body: dict, timeout, provider: 
                             
                         try:
                             chunk_data = json.loads(data_str)
-                            delta = chunk_data.get('choices', [{}])[0].get('delta', {})
+                            if chunk_data.get('usage'):
+                                _log_cache_usage(provider['name'], body.get('model', ''), chunk_data['usage'], stream=True)
+                            choices = chunk_data.get('choices') or []
+                            if not choices:
+                                yield f"{line}\n\n"
+                                continue
+                            delta = choices[0].get('delta', {})
                             
                             has_content = 'content' in delta and delta['content']
                             has_reasoning = 'reasoning_content' in delta and delta['reasoning_content']
@@ -724,6 +839,8 @@ async def _proxy_json(url: str, headers: dict, body: dict, timeout, provider: di
         )
 
     response_data = response.json()
+    if response_data.get('usage'):
+        _log_cache_usage(provider['name'], body.get('model', ''), response_data['usage'], stream=False)
 
     # [IMAGE_INTERCEPT] 拦截并转存 Base64 图片
     try:
