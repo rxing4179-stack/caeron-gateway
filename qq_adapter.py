@@ -651,14 +651,23 @@ async def split_and_send(target_type: str, target_id: int, reply: str):
     reply = re.sub(r'\[(QQ|Operit|群聊|私聊|系统|QQ·私聊|QQ·群聊)[^\]]*\]\s*', '', reply)
     # 3. 全局过滤各种格式的时间戳（不限行首）
     reply = re.sub(r'\[?\d{4}年\d{1,2}月\d{1,2}日\s*\d{1,2}:\d{2}(:\d{2})?\]?\s*', '', reply)
+    # 3.5. 保护 [表情:xxx] / [表情包:xxx] 标签，避免后续去括号与按标点切句把标签劈碎
+    protected_stickers = []
+    def _protect_sticker(m):
+        idx = len(protected_stickers)
+        protected_stickers.append(m.group(0))
+        return f"\x00STK{idx}\x00"
+    reply = re.sub(r'\[(表情|表情包):[^\]]+\]', _protect_sticker, reply)
     # 4. 全局物理剔除所有 *动作*、中文括号（动作/心理）、英文括号(动作/心理)
     reply = re.sub(r'\*[^*]+\*', '', reply)
     reply = re.sub(r'（[^）]+）', '', reply)
     reply = re.sub(r'\([^)]+\)', '', reply)
-    # 5. 如果模型仍输出了小说式双引号+旁白，提取对白
+    # 5. 如果模型仍输出了小说式双引号+旁白，提取对白（保留可能位于引号外的表情占位符）
     quotes = re.findall(r'[“"「]([^”"」]+)[”"」]', reply)
     if quotes and len(''.join(quotes)) >= len(reply) * 0.4:
-        reply = ' '.join(quotes)
+        joined = ' '.join(quotes)
+        missing_tokens = [f"\x00STK{i}\x00" for i in range(len(protected_stickers)) if f"\x00STK{i}\x00" not in joined]
+        reply = joined + (' ' + ' '.join(missing_tokens) if missing_tokens else '')
 
     # 6. 戳一戳触发检测
     if re.search(r'\[(戳一戳|poke|戳你|戳了戳你)\]', reply, flags=re.IGNORECASE):
@@ -687,6 +696,13 @@ async def split_and_send(target_type: str, target_id: int, reply: str):
         if is_action_narration(part):
             logger.info(f"[QQ] 过滤掉动作描写句子: {part}")
             continue
+
+        # 还原受保护的表情标签
+        if protected_stickers and "\x00STK" in part:
+            for idx, orig_tag in enumerate(protected_stickers):
+                token = f"\x00STK{idx}\x00"
+                if token in part:
+                    part = part.replace(token, orig_tag)
 
         # 将文本中的中文表情及自定义表情转换为 CQ 码
         part = convert_emojis_and_stickers(part)
